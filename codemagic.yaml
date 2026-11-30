@@ -20,12 +20,26 @@ workflows:
         distribution_type: app_store
         bundle_identifier: ro.constan.management
     scripts:
-      - name: Configurează semnarea pentru testare internă
+      - name: Arhivează și exportă aplicația semnată
         script: |
-          xcode-project --verbose use-profiles --project CONSTAN.xcodeproj --custom-export-options='{"testFlightInternalTestingOnly": true}'
-      - name: Compilează și semnează aplicația
-        script: |
-          xcode-project build-ipa --project CONSTAN.xcodeproj --scheme CONSTAN
+          set -euo pipefail
+          xcodebuild -project CONSTAN.xcodeproj -scheme CONSTAN -configuration Release -destination 'generic/platform=iOS' -archivePath build/CONSTAN.xcarchive CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=AATU573TBP CODE_SIGN_IDENTITY='Apple Distribution' PROVISIONING_PROFILE_SPECIFIER='CONSTAN App Store Distribution' archive
+          cat > build/ExportOptions.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>teamID</key><string>AATU573TBP</string>
+            <key>provisioningProfiles</key>
+            <dict><key>ro.constan.management</key><string>CONSTAN App Store Distribution</string></dict>
+            <key>testFlightInternalTestingOnly</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath build/CONSTAN.xcarchive -exportOptionsPlist build/ExportOptions.plist -exportPath build/ios/ipa
     artifacts:
       - build/ios/ipa/*.ipa
     publishing:
