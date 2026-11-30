@@ -22,7 +22,7 @@ workflows:
     scripts:
       - name: Configurează semnarea pentru testare internă
         script: |
-          xcode-project use-profiles --custom-export-options='{"testFlightInternalTestingOnly": true}'
+          xcode-project --verbose use-profiles --project CONSTAN.xcodeproj --custom-export-options='{"testFlightInternalTestingOnly": true}'
       - name: Compilează și semnează aplicația
         script: |
           xcode-project build-ipa --project CONSTAN.xcodeproj --scheme CONSTAN
