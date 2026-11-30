@@ -10,8 +10,8 @@ workflows:
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
     artifacts:
       - build/Build/Products/Debug-iphonesimulator/CONSTAN.app
-  constan-ios-testflight:
-    name: CONSTAN iPhone - TestFlight intern
+  constan-ios-app-store:
+    name: CONSTAN iPhone - App Store
     integrations:
       app_store_connect: CONSTAN TestFlight
     environment:
@@ -35,7 +35,6 @@ workflows:
             <key>teamID</key><string>AATU573TBP</string>
             <key>provisioningProfiles</key>
             <dict><key>ro.constan.management</key><string>CONSTAN App Store Distribution</string></dict>
-            <key>testFlightInternalTestingOnly</key><true/>
           </dict>
           </plist>
           PLIST
