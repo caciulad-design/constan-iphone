@@ -3,11 +3,13 @@ import WebKit
 import Network
 import QuickLook
 import LocalAuthentication
+import Security
 
-// CONSTAN iPhone 1.1 (build 3)
+// CONSTAN iPhone 1.2 (build 6)
+// - conectare cu Face ID: utilizatorul și parola se păstrează în Keychain, protejate de Face ID;
+//   dacă Face ID nu merge, se afișează formularul obișnuit cu utilizator și parolă
 // - ecran propriu „Fără internet” cu reîncărcare automată când revine conexiunea
 // - PDF-urile se deschid în previzualizarea iOS, cu buton de partajare (WhatsApp, Mail, Fișiere)
-// - blocare opțională cu Face ID / cod la deschidere și după 5 minute în fundal
 
 @main
 struct ConstanApp: App {
@@ -26,12 +28,87 @@ struct ConstanScreen: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UINavigationController, context: Context) {}
 }
 
+/// Datele de conectare salvate în Keychain, accesibile doar după Face ID pe acest telefon.
+enum LoginVault {
+    private static let service = "ro.constan.management.login"
+    private static let account = "constan"
+    private static let savedNameKey = "constan.faceIdLoginName"
+
+    static var savedName: String? { UserDefaults.standard.string(forKey: savedNameKey) }
+
+    static func save(name: String, password: String) -> Bool {
+        remove()
+        guard let data = try? JSONEncoder().encode([name, password]),
+              let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                                                           .biometryCurrentSet, nil) else { return false }
+        let item: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessControl as String: access,
+            kSecValueData as String: data
+        ]
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { return false }
+        UserDefaults.standard.set(name, forKey: savedNameKey)
+        return true
+    }
+
+    static func read(using context: LAContext) -> (name: String, password: String)? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecUseAuthenticationContext as String: context
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let values = try? JSONDecoder().decode([String].self, from: data), values.count == 2 else { return nil }
+        return (values[0], values[1])
+    }
+
+    static func remove() {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
+                       kSecAttrService as String: service,
+                       kSecAttrAccount as String: account] as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: savedNameKey)
+    }
+}
+
+/// Evită ciclul de reținere dintre WKUserContentController și controller.
+final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
+    }
+}
+
 final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
-                                   QLPreviewControllerDataSource {
+                                   QLPreviewControllerDataSource, WKScriptMessageHandler {
     private static let home = URL(string: "https://app.constan.ro/")!
-    private static let lockKey = "constan.faceIdLock"
-    private static let lockAskedKey = "constan.faceIdAsked"
-    private let browser = WKWebView(frame: .zero)
+    private static let offerDeclinedKey = "constan.faceIdLoginDeclined"
+    // Raportează aplicației native rezultatul conectării din pagină (doar pe app.constan.ro).
+    private static let loginWatcher = """
+    (function () {
+        if (location.hostname !== 'app.constan.ro') return;
+        const original = window.fetch;
+        window.fetch = async function (input, init) {
+            const response = await original.apply(this, arguments);
+            try {
+                const url = typeof input === 'string' ? input : input.url;
+                if (url.endsWith('/api/login') && init && init.body) {
+                    const body = JSON.parse(init.body);
+                    window.webkit.messageHandlers.constanLogin.postMessage({ok: response.ok, name: body.name, password: body.password});
+                }
+            } catch (error) {}
+            return response;
+        };
+    })();
+    """
+
+    private var browser: WKWebView!
     private let offlineView = UIStackView()
     private let monitor = NWPathMonitor()
     private var failed = false
@@ -39,14 +116,20 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
     private var previewFile: URL?
     private var downloadTargets: [ObjectIdentifier: URL] = [:]
     private var backgroundSince: Date?
-    private var lockCover: UIView?
-    private var unlocking = false
-    private var didInitialLock = false
+    private var cover: UIView?
+    private var authenticating = false
+    private var autoLoginName: String?
+    private var didInitialCheck = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "CONSTAN"
         view.backgroundColor = .systemBackground
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.addUserScript(
+            WKUserScript(source: Self.loginWatcher, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        configuration.userContentController.add(WeakMessageHandler(self), name: "constanLogin")
+        browser = WKWebView(frame: .zero, configuration: configuration)
         browser.navigationDelegate = self
         browser.uiDelegate = self
         browser.translatesAutoresizingMaskIntoConstraints = false
@@ -58,14 +141,7 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
             browser.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         browser.allowsBackForwardNavigationGestures = true
-        let refreshButton = UIBarButtonItem(
-            barButtonSystemItem: .refresh, target: self, action: #selector(reloadPage)
-        )
-        let lockButton = UIBarButtonItem(
-            title: "Face ID", style: .plain, target: self, action: #selector(openAppLock)
-        )
-        lockButton.accessibilityLabel = "Blocarea aplicației"
-        navigationItem.rightBarButtonItems = [refreshButton, lockButton]
+        updateToolbar()
         buildOfflineView()
         startNetworkMonitor()
         NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackground),
@@ -77,13 +153,178 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard !didInitialLock else { return }
-        didInitialLock = true
-        if UserDefaults.standard.bool(forKey: Self.lockKey) {
-            lockIfNeeded(force: true)
-        } else if !UserDefaults.standard.bool(forKey: Self.lockAskedKey) {
-            offerFaceId()
+        guard !didInitialCheck else { return }
+        didInitialCheck = true
+        if LoginVault.savedName != nil { faceIdLogin() }
+    }
+
+    private func updateToolbar() {
+        let refreshButton = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(reloadPage))
+        var items = [refreshButton]
+        if LoginVault.savedName != nil {
+            let faceId = UIBarButtonItem(title: "Face ID", style: .plain, target: self, action: #selector(faceIdMenu))
+            faceId.accessibilityLabel = "Conectare cu Face ID"
+            items.append(faceId)
         }
+        navigationItem.rightBarButtonItems = items
+    }
+
+    // MARK: Conectare cu Face ID
+
+    @objc private func faceIdMenu() {
+        guard presentedViewController == nil, let name = LoginVault.savedName else { return }
+        let sheet = UIAlertController(title: "Face ID", message: "Conectare salvată pentru \(name).", preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Conectează-te cu Face ID", style: .default) { [weak self] _ in self?.faceIdLogin() })
+        sheet.addAction(UIAlertAction(title: "Nu mai folosi Face ID", style: .destructive) { [weak self] _ in
+            LoginVault.remove()
+            self?.updateToolbar()
+        })
+        sheet.addAction(UIAlertAction(title: "Renunță", style: .cancel))
+        sheet.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItems?.last
+        present(sheet, animated: true)
+    }
+
+    /// Face ID reușit → conectare automată cu datele salvate; eșuat sau anulat → formularul cu utilizator și parolă.
+    private func faceIdLogin() {
+        guard !authenticating, LoginVault.savedName != nil else { return }
+        authenticating = true
+        showCover()
+        let context = LAContext()
+        context.localizedFallbackTitle = "Folosește parola"
+        context.localizedCancelTitle = "Renunță"
+        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Conectare la CONSTAN") { [weak self] success, _ in
+            let credentials = success ? LoginVault.read(using: context) : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.authenticating = false
+                self.hideCover()
+                if let credentials {
+                    self.submitLogin(name: credentials.name, password: credentials.password)
+                } else {
+                    self.showPasswordLogin()
+                }
+            }
+        }
+    }
+
+    /// Completează formularul de autentificare din pagină și îl trimite. Dacă sesiunea e deja activă, nu face nimic.
+    private func submitLogin(name: String, password: String) {
+        autoLoginName = name
+        let script = """
+        for (let attempt = 0; attempt < 80; attempt++) {
+            const form = document.querySelector('body.signedOut form');
+            if (form && form.querySelector('[name=name]')) {
+                form.querySelector('[name=name]').value = name;
+                form.querySelector('[name=password]').value = password;
+                form.requestSubmit();
+                return 'submitted';
+            }
+            if (document.querySelector('.railAccount')) return 'active';
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        return 'timeout';
+        """
+        browser.callAsyncJavaScript(script, arguments: ["name": name, "password": password], in: nil, in: .page) { [weak self] result in
+            if case .success(let value) = result, (value as? String) != "submitted" { self?.autoLoginName = nil }
+        }
+    }
+
+    /// Fără Face ID: închide sesiunea activă și arată formularul cu utilizator și parolă.
+    private func showPasswordLogin() {
+        let script = """
+        if (document.querySelector('.railAccount')) {
+            await fetch('/api/logout', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+            location.reload();
+            return 'logged-out';
+        }
+        return 'form';
+        """
+        browser.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page, completionHandler: nil)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "constanLogin", message.frameInfo.isMainFrame,
+              message.frameInfo.request.url?.host == Self.home.host,
+              let body = message.body as? [String: Any],
+              let ok = body["ok"] as? Bool, let name = body["name"] as? String,
+              let password = body["password"] as? String else { return }
+        let wasAutomatic = autoLoginName == name
+        autoLoginName = nil
+        if !ok {
+            if wasAutomatic {
+                LoginVault.remove()
+                updateToolbar()
+                showMessage("Parola salvată nu mai este valabilă. Conectează-te cu utilizatorul și parola; apoi poți activa din nou Face ID.")
+            }
+            return
+        }
+        if wasAutomatic {
+            return
+        }
+        if LoginVault.savedName == name {
+            _ = LoginVault.save(name: name, password: password)
+            return
+        }
+        offerFaceIdLogin(name: name, password: password)
+    }
+
+    private func offerFaceIdLogin(name: String, password: String) {
+        let context = LAContext()
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
+              presentedViewController == nil,
+              UserDefaults.standard.string(forKey: Self.offerDeclinedKey) != name else { return }
+        let method = context.biometryType == .touchID ? "Touch ID" : "Face ID"
+        let alert = UIAlertController(title: "Te conectezi cu \(method) data viitoare?",
+                                      message: "Utilizatorul și parola se păstrează doar pe acest iPhone, protejate de \(method). Dacă \(method) nu merge, te conectezi cu utilizatorul și parola.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Nu", style: .cancel) { _ in
+            UserDefaults.standard.set(name, forKey: Self.offerDeclinedKey)
+        })
+        alert.addAction(UIAlertAction(title: "Activează", style: .default) { [weak self] _ in
+            if LoginVault.save(name: name, password: password) {
+                UserDefaults.standard.removeObject(forKey: Self.offerDeclinedKey)
+                self?.updateToolbar()
+            } else {
+                self?.showMessage("\(method) nu a putut fi activat. Verifică dacă iPhone-ul are cod de acces și \(method) configurat.")
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    @objc private func didEnterBackground() {
+        backgroundSince = Date()
+    }
+
+    @objc private func willEnterForeground() {
+        guard LoginVault.savedName != nil, let since = backgroundSince, Date().timeIntervalSince(since) > 300 else { return }
+        faceIdLogin()
+    }
+
+    private func showCover() {
+        guard cover == nil else { return }
+        let cover = UIView()
+        cover.backgroundColor = .systemBackground
+        cover.translatesAutoresizingMaskIntoConstraints = false
+        let label = UILabel()
+        label.text = "CONSTAN"
+        label.font = .systemFont(ofSize: 28, weight: .bold)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(label)
+        view.addSubview(cover)
+        NSLayoutConstraint.activate([
+            cover.topAnchor.constraint(equalTo: view.topAnchor),
+            cover.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            cover.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            cover.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            label.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: cover.centerYAnchor)
+        ])
+        self.cover = cover
+    }
+
+    private func hideCover() {
+        cover?.removeFromSuperview()
+        cover = nil
     }
 
     // MARK: Fără internet
@@ -188,7 +429,7 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
             }
         } else {
             decisionHandler(.cancel)
-            if action.navigationType == .linkActivated && ["https", "mailto", "tel", "otpauth"].contains(url.scheme ?? "") {
+            if action.navigationType == .linkActivated && ["https", "mailto", "tel"].contains(url.scheme ?? "") {
                 UIApplication.shared.open(url)
             }
         }
@@ -238,98 +479,6 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
 
     func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
         previewFile! as NSURL
-    }
-
-    // MARK: Face ID
-
-    @objc private func openAppLock() {
-        if UserDefaults.standard.bool(forKey: Self.lockKey) {
-            showMessage("Blocarea aplicației este activă.")
-        } else {
-            offerFaceId(showUnavailable: true)
-        }
-    }
-
-    private func offerFaceId(showUnavailable: Bool = false) {
-        guard presentedViewController == nil else { return }
-        let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
-            if showUnavailable { showMessage("Configurează un cod de acces în Configurările iPhone, apoi încearcă din nou.") }
-            return
-        }
-        UserDefaults.standard.set(true, forKey: Self.lockAskedKey)
-        let method = context.biometryType == .faceID ? "Face ID" : context.biometryType == .touchID ? "Touch ID" : "codul telefonului"
-        let alert = UIAlertController(title: "Protejezi CONSTAN cu \(method)?",
-                                      message: "Aplicația va cere \(method) la deschidere și după 5 minute în fundal.",
-                                      preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Nu acum", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Activează", style: .default) { _ in
-            UserDefaults.standard.set(true, forKey: Self.lockKey)
-        })
-        present(alert, animated: true)
-    }
-
-    @objc private func didEnterBackground() {
-        backgroundSince = Date()
-        if UserDefaults.standard.bool(forKey: Self.lockKey) { showLockCover() }
-    }
-
-    @objc private func willEnterForeground() {
-        lockIfNeeded(force: false)
-    }
-
-    private func showLockCover() {
-        guard lockCover == nil, let window = view.window else { return }
-        let cover = UIView(frame: window.bounds)
-        cover.backgroundColor = .systemBackground
-        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        let label = UILabel()
-        label.text = "CONSTAN"
-        label.font = .systemFont(ofSize: 28, weight: .bold)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        let unlock = UIButton(type: .system)
-        unlock.setTitle("Deblochează", for: .normal)
-        unlock.titleLabel?.font = .preferredFont(forTextStyle: .headline)
-        unlock.addTarget(self, action: #selector(authenticate), for: .touchUpInside)
-        unlock.translatesAutoresizingMaskIntoConstraints = false
-        cover.addSubview(label)
-        cover.addSubview(unlock)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: cover.centerYAnchor, constant: -20),
-            unlock.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
-            unlock.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 16)
-        ])
-        window.addSubview(cover)
-        lockCover = cover
-    }
-
-    private func lockIfNeeded(force: Bool) {
-        guard UserDefaults.standard.bool(forKey: Self.lockKey) else { hideLockCover(); return }
-        let away = backgroundSince.map { Date().timeIntervalSince($0) } ?? .infinity
-        if force || away > 300 {
-            showLockCover()
-            authenticate()
-        } else {
-            hideLockCover()
-        }
-    }
-
-    @objc private func authenticate() {
-        guard !unlocking else { return }
-        unlocking = true
-        let context = LAContext()
-        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Deblochează CONSTAN") { [weak self] success, _ in
-            DispatchQueue.main.async {
-                self?.unlocking = false
-                if success { self?.hideLockCover() }
-            }
-        }
-    }
-
-    private func hideLockCover() {
-        lockCover?.removeFromSuperview()
-        lockCover = nil
     }
 
     // MARK: Dialoguri JavaScript
