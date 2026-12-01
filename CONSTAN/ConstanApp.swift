@@ -58,14 +58,14 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
             browser.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         browser.allowsBackForwardNavigationGestures = true
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let refreshButton = UIBarButtonItem(
             barButtonSystemItem: .refresh, target: self, action: #selector(reloadPage)
         )
         let lockButton = UIBarButtonItem(
-            image: UIImage(systemName: "lock"), style: .plain, target: self, action: #selector(openAppLock)
+            title: "Face ID", style: .plain, target: self, action: #selector(openAppLock)
         )
         lockButton.accessibilityLabel = "Blocarea aplicației"
-        navigationItem.leftBarButtonItem = lockButton
+        navigationItem.rightBarButtonItems = [refreshButton, lockButton]
         buildOfflineView()
         startNetworkMonitor()
         NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackground),
