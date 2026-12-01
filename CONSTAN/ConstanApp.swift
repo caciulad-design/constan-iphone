@@ -61,6 +61,11 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .refresh, target: self, action: #selector(reloadPage)
         )
+        let lockButton = UIBarButtonItem(
+            image: UIImage(systemName: "lock"), style: .plain, target: self, action: #selector(openAppLock)
+        )
+        lockButton.accessibilityLabel = "Blocarea aplicației"
+        navigationItem.leftBarButtonItem = lockButton
         buildOfflineView()
         startNetworkMonitor()
         NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackground),
@@ -237,10 +242,22 @@ final class ConstanViewController: UIViewController, WKNavigationDelegate, WKUID
 
     // MARK: Face ID
 
-    private func offerFaceId() {
-        UserDefaults.standard.set(true, forKey: Self.lockAskedKey)
+    @objc private func openAppLock() {
+        if UserDefaults.standard.bool(forKey: Self.lockKey) {
+            showMessage("Blocarea aplicației este activă.")
+        } else {
+            offerFaceId(showUnavailable: true)
+        }
+    }
+
+    private func offerFaceId(showUnavailable: Bool = false) {
+        guard presentedViewController == nil else { return }
         let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil), presentedViewController == nil else { return }
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+            if showUnavailable { showMessage("Configurează un cod de acces în Configurările iPhone, apoi încearcă din nou.") }
+            return
+        }
+        UserDefaults.standard.set(true, forKey: Self.lockAskedKey)
         let method = context.biometryType == .faceID ? "Face ID" : context.biometryType == .touchID ? "Touch ID" : "codul telefonului"
         let alert = UIAlertController(title: "Protejezi CONSTAN cu \(method)?",
                                       message: "Aplicația va cere \(method) la deschidere și după 5 minute în fundal.",
